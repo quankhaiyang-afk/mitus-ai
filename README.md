@@ -7,44 +7,90 @@ Model OCR đọc chữ in tiếng Việt và tiếng Anh, thiết kế để ch�
 - Chạy qua ONNX Runtime: DirectML (GPU NVIDIA, AMD, Intel có DirectX 12), CUDA, hoặc CPU.
 - Train từ đầu bằng ảnh chữ tự sinh (`mitus/synth.py`), không dùng trọng số của bên khác.
 
-## Dùng
+## Cài
 
 ```
-pip install -r requirements.txt
-python -m mitus anh.png
-python -m mitus anh.png --json --device dml
+pip install git+https://github.com/quankhaiyang-afk/mitus-ai
 ```
+
+Đọc thêm PDF và ảnh HEIC của iPhone: `pip install pypdfium2 pillow-heif`. Muốn sửa mã thì tải repo về rồi `pip install -r requirements.txt`; mọi lệnh `mitus` dưới đây khi đó là `python -m mitus`.
+
+## Dùng ở dòng lệnh
+
+```
+mitus anh.png                              # in chữ ra màn hình
+mitus hoa_don.jpg --rows                   # các ô cùng hàng nằm trên một dòng, dán được vào Excel
+mitus thu_muc -r --out-dir ket_qua --skip-existing    # cả thư mục, chạy lại thì làm tiếp phần dở
+mitus scan.pdf --rotate -f jsonl -o kq.jsonl          # PDF, tự dựng trang nằm ngang
+mitus --clipboard                          # ảnh vừa chụp bằng Win+Shift+S
+mitus --info                               # máy đang dùng thiết bị nào, vì sao không dùng GPU
+```
+
+`-f` nhận `text`, `rows`, `json`, `jsonl`, `tsv`, `hocr`. `--draw thu_muc` lưu ảnh có khung quanh từng dòng để xem dòng nào sót. Ảnh hỏng được báo ra stderr, các ảnh còn lại vẫn đọc tiếp, mã thoát là 1. Xem hết bằng `mitus --help`.
+
+## Dùng trong Python
 
 ```python
-from mitus.ocr import MitusOCR
-ocr = MitusOCR()                  # tự chọn CUDA > DirectML > CPU
+from mitus import MitusOCR, pages
+
+ocr = MitusOCR()                           # tự chọn CUDA > DirectML > CPU, GPU lỗi thì lùi dần về CPU
 for d in ocr.read("anh.png"):
-    print(d["text"], d["conf"], d["box"])
+    print(d["text"], d["conf"], d["row"], d["box"])
+
+ocr.read_text("hoa_don.jpg")               # chữ thuần, các ô cùng hàng cách nhau bằng tab
+ocr.read(anh, min_conf=.6, rotate=True, words=True, order="columns", region=(0, 0, 600, 200))
+for trang in pages("scan.pdf"):
+    print(ocr.read_text(trang))
 ```
 
-Ảnh ít chữ hoặc chữ to: giảm `--det-size` (ví dụ 640) để nhanh hơn. Lần đọc đầu với một cỡ ảnh mới chậm hơn vì GPU phải biên dịch.
+`read()` nhận đường dẫn, bytes, tệp đang mở, mảng numpy (8/16 bit, số thực, bool) và ảnh PIL. Ảnh có kênh trong suốt, cờ xoay EXIF được xử lý sẵn. Gọi từ nhiều luồng được.
+
+## Máy chủ HTTP
+
+```
+python -m mitus.serve --port 8765
+curl --data-binary @anh.png "http://127.0.0.1:8765/read?rotate=1"
+```
+
+Mặc định chỉ nghe trên máy này. Muốn máy khác gọi được thì đặt biến môi trường `MITUS_TOKEN`, chạy với `--host 0.0.0.0`, và gửi kèm `Authorization: Bearer <mã>`. `GET /health` để giám sát.
 
 ## Train và đo
 
 ```
-python train.py det --steps 4000 --resume
-python train.py rec --steps 16000 --resume
+pip install -r requirements-train.txt
+python train.py det --resume
+python train.py rec --resume
 python export.py
-python bench.py --runs 20
+python bench.py --errors                   # in luôn các dòng đọc sai
+python bench.py --samples anh_cua_toi      # đo trên ảnh của bạn, mỗi ảnh kèm tệp .txt cùng tên
 ```
 
-Train cần PyTorch bản CUDA. Nên chạy lần lượt từng mạng để không hết RAM; `--resume` train tiếp lượt đang dở.
+Train cần PyTorch bản CUDA. Nên chạy lần lượt từng mạng để không hết RAM. `--resume` train tiếp lượt đang dở, `--init` tinh chỉnh từ trọng số đang có. Trọng số trong `weights/` chỉ bị ghi đè khi bản mới chấm điểm cao hơn. Ctrl+C là lưu lại rồi dừng.
 
 ## Kết quả
 
-9 ảnh trong `samples/` (213 dòng, dàn trang bằng HTML, 2 ảnh làm nghiêng/mờ/nhiễu), đo bằng `bench.py`:
+9 ảnh trong `samples/` (213 dòng, dàn trang bằng HTML, 2 ảnh làm nghiêng/mờ/nhiễu), đo bằng `bench.py`, cùng một bộ trọng số:
 
-| | Ký tự đúng | Dòng đúng hoàn toàn | ms mỗi ảnh (trung vị) |
-|---|---|---|---|
-| RTX 2060, DirectML fp16 | 99,3% | 89,2% | 18 |
-| CPU i5-12400F | 99,3% | 88,7% | 230 |
+| | Ký tự đúng | Dòng đúng hoàn toàn |
+|---|---|---|
+| v0.1, DirectML fp16 | 99,30% | 89,2% |
+| v0.2, DirectML fp16 | 99,44% | 91,5% |
+| v0.2, CPU | 99,44% | 91,5% |
+
+Ảnh khó, dựng từ chính bộ mẫu:
+
+| | v0.1 | v0.2 |
+|---|---|---|
+| Ảnh chụp màn hình dài 640x7800 | 12/492 dòng | 492/492 dòng |
+| Tấm ghép 3840x3900 | 113/1476 dòng | 1476/1476 dòng |
+| Cả 9 ảnh thu nhỏ còn 0,67 | 97,3% | 99,2% |
+| Cả 9 ảnh thu nhỏ còn 0,5 | 84,6% | 94,8% |
+
+Tốc độ, trung vị mỗi ảnh, đo xen kẽ hai bản trên cùng một máy đang chạy việc khác: RTX 2060 qua DirectML 21 ms (v0.1: 20 ms, v0.2 chậm hơn một chút vì cắt dòng kỹ hơn); CPU i5-12400F khoảng 125 ms (v0.1: khoảng 400 ms).
 
 Cách cắt dòng và dữ liệu train đã được chỉnh sau khi xem lỗi trên chính bộ ảnh này, nên độ đúng trên ảnh lạ có thể thấp hơn.
+
+Gặp trục trặc: xem [docs/su-co.md](docs/su-co.md).
 
 ## Giới hạn
 

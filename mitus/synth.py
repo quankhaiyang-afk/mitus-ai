@@ -121,21 +121,27 @@ def text(max_chars):
 
 # ---------------------------------------------------------------- font
 _fonts = {}
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fonts.cache.txt")
 
 
 def list_fonts():
     """Các font trên máy vẽ được đủ dấu tiếng Việt (có lưu đệm)."""
-    cache = os.path.join(os.path.dirname(__file__), "..", "fonts.cache.txt")
+    cache = CACHE
     if os.path.exists(cache):
-        return open(cache, encoding="utf-8").read().split("\n")
+        with open(cache, encoding="utf-8") as f:
+            ok = f.read().split("\n")
+        if all(map(os.path.isfile, ok)):                     # rỗng hoặc có font vừa bị gỡ thì dò lại
+            return ok
     cand = []
-    for d in ("C:/Windows/Fonts", os.path.expandvars("%LOCALAPPDATA%/Microsoft/Windows/Fonts"),
-              "/usr/share/fonts/**", "/Library/Fonts"):
+    home = os.path.expanduser("~")
+    for d in ("C:/Windows/Fonts", os.path.expandvars("%LOCALAPPDATA%/Microsoft/Windows/Fonts"), "/usr/share/fonts/**", "/usr/local/share/fonts/**",
+              home + "/.fonts/**", home + "/.local/share/fonts/**", "/Library/Fonts/**", "/System/Library/Fonts/**", home + "/Library/Fonts/**",
+              *(p + "/**" for p in os.environ.get("MITUS_FONTS", "").split(os.pathsep) if p)):
         for e in ("ttf", "otf", "ttc"):
             cand += glob.glob(f"{d}/*.{e}", recursive=True)
     probe = "ăâđêôơưẠạẤấẩẫậắằẳẵặẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
     ok = []
-    for f in cand:
+    for f in dict.fromkeys(cand):
         try:
             ft = ImageFont.truetype(f, 32)
             sig = lambda c: (ft.getmask(c).size, bytes(ft.getmask(c)))
@@ -145,15 +151,21 @@ def list_fonts():
                 ok.append(f.replace("\\", "/"))
         except Exception:
             pass
-    open(cache, "w", encoding="utf-8").write("\n".join(ok))
+    if ok:
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write("\n".join(ok))
     return ok
 
 
 def split_fonts(train=True):
     """~10% font được giữ riêng để chấm điểm, không bao giờ dùng khi train."""
     f = list_fonts()
+    if not f:
+        raise RuntimeError("Không tìm thấy font nào vẽ đủ dấu tiếng Việt. Ubuntu/Debian: apt install fonts-noto-core fonts-dejavu")
     held = [p for p in f if zlib.crc32(os.path.basename(p).encode()) % 10 == 0]
-    return [p for p in f if p not in held] if train else held
+    if not held or len(held) == len(f):                      # máy có quá ít font
+        held = f[-1:]
+    return ([p for p in f if p not in held] or f) if train else held
 
 
 def font(path, size):

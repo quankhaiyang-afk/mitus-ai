@@ -1,0 +1,3 @@
+# Train và xuất model. Có GPU NVIDIA thì cài PyTorch bản CUDA theo https://pytorch.org trước.
+-r requirements.txt
+torch>=2.3

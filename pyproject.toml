@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mitus-ai"
+description = "OCR tiếng Việt/Anh nhẹ, chạy nhanh trên GPU đời thấp (ONNX Runtime: DirectML, CUDA, CPU)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dynamic = ["version"]
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+    "pillow>=10",
+    "onnxruntime-directml>=1.17; sys_platform == 'win32'",
+    "onnxruntime>=1.17; sys_platform != 'win32'",
+]
+
+[project.optional-dependencies]
+pdf = ["pypdfium2>=4.20"]
+heic = ["pillow-heif>=0.16"]
+
+[project.scripts]
+mitus = "mitus.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/quankhaiyang-afk/mitus-ai"
+
+[tool.setuptools]
+packages = ["mitus", "mitus.weights"]
+
+[tool.setuptools.package-dir]
+"mitus.weights" = "weights"
+
+[tool.setuptools.package-data]
+"mitus.weights" = ["*.onnx"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mitus.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

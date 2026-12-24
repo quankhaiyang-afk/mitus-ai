@@ -5,3 +5,7 @@ __pycache__/
 *.log
 *.tmp
 fonts.cache.txt
+.pytest_cache/
+build/
+dist/
+*.egg-info/

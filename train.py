@@ -1,4 +1,4 @@
-"""Train Mitus AI.  python train.py rec --steps 24000   |   python train.py det --steps 6000"""
+"""Train Mitus AI.  python train.py rec   |   python train.py det   (xem --help)"""
 import argparse
 import os
 import random
@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, IterableDataset
 
 from mitus import synth
 from mitus.charset import decode, encode
+from mitus.metrics import distance
 from mitus.model import MitusDet, MitusRec
 
 
@@ -54,15 +55,6 @@ class Pages(IterableDataset):
             yield torch.from_numpy(np.stack([a for a, _ in p]))[:, None], torch.from_numpy(np.stack([m for _, m in p]))[:, None]
 
 
-def distance(a, b):
-    d = list(range(len(b) + 1))
-    for i, x in enumerate(a, 1):
-        prev, d[0] = d[0], i
-        for j, y in enumerate(b, 1):
-            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (x != y))
-    return d[-1]
-
-
 def det_loss(o, y):
     y = y.float() / 255
     pos = y > .3
@@ -72,6 +64,12 @@ def det_loss(o, y):
     p = o.sigmoid()
     dice = 1 - (2 * (p * y).sum() + 1) / (p.sum() + y.sum() + 1)
     return bce[pos].sum() / pos.sum().clamp(min=1) + neg.topk(k)[0].mean() + bce.mean() + dice
+
+
+def val_set(kind):
+    """Bộ chấm điểm cố định, chỉ dùng font được giữ riêng."""
+    it = iter(Lines(100, False, 777) if kind == "rec" else Pages(8, False, 777))
+    return [next(it) for _ in range(20 if kind == "rec" else 10)]
 
 
 @torch.no_grad()
@@ -92,62 +90,111 @@ def evaluate(kind, m, val, dev):
     return (1 - e / n, f"ký tự đúng {100 * (1 - e / n):.2f}%  dòng đúng {100 * ok / tot:.2f}%") if kind == "rec" else (e / n, f"IoU {e / n:.4f}")
 
 
-if __name__ == "__main__":
+WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights")
+
+
+def save(x, path):
+    """Ghi xong mới thay tệp cũ, mất điện giữa chừng không làm hỏng bản đang có."""
+    torch.save(x, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def held(kind, path, val, dev):
+    """Điểm của trọng số đang có trong path, -1 nếu chưa có. Chỉ được ghi đè khi vượt điểm này."""
+    if not os.path.exists(path):
+        return -1
+    m = MitusRec() if kind == "rec" else MitusDet()
+    m.load_state_dict(torch.load(path, map_location="cpu"))
+    v, msg = evaluate(kind, m.to(dev), val, dev)
+    print(f"{path} đang có: {msg}. Chỉ ghi đè khi tốt hơn.", flush=True)
+    return v
+
+
+def main(argv=None):
     a = argparse.ArgumentParser()
     a.add_argument("kind", choices=["rec", "det"])
-    a.add_argument("--steps", type=int, default=24000)
+    a.add_argument("--steps", type=int, help="mặc định 16000 cho rec, 4000 cho det")
     a.add_argument("--bs", type=int)
     a.add_argument("--lr", type=float, default=2e-3)
     a.add_argument("--workers", type=int, default=4)
     a.add_argument("--resume", action="store_true", help="train tiếp lượt đang dở (weights/<kind>.ckpt)")
     a.add_argument("--init", action="store_true", help="lượt mới, bắt đầu từ weights/<kind>.pt")
-    a = a.parse_args()
+    a.add_argument("--eval", action="store_true", help="chỉ chấm điểm weights/<kind>.pt rồi thoát")
+    a.add_argument("--seed", type=int, help="cố định dữ liệu và khởi tạo để so sánh các lượt (mặc định: theo giờ)")
+    a = a.parse_args(argv)
+    a.steps = a.steps or {"rec": 16000, "det": 4000}[a.kind]
+    if a.seed is not None:
+        torch.manual_seed(a.seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.backends.cudnn.benchmark = a.kind == "det"
     bs = a.bs or (128 if a.kind == "rec" else 12)
     m, DS = (MitusRec(), Lines) if a.kind == "rec" else (MitusDet(), Pages)
-    path = f"weights/{a.kind}.pt"
+    path = os.path.join(WEIGHTS, f"{a.kind}.pt")
     if a.init:
         m.load_state_dict(torch.load(path, map_location="cpu"))
     m.to(dev)
-    it = iter(DS(100 if a.kind == "rec" else 8, False, 777))
-    val = [next(it) for _ in range(20 if a.kind == "rec" else 10)]
-    seed = int(time.time())
-    dl = DataLoader(DS(bs, True, seed), batch_size=None, num_workers=a.workers, prefetch_factor=2, pin_memory=dev == "cuda")
+    val = val_set(a.kind)
+    if a.eval:
+        if held(a.kind, path, val, dev) < 0:
+            raise SystemExit(f"Không có {path}")
+        return
+    seed = int(time.time()) if a.seed is None else a.seed
+    dl = DataLoader(DS(bs, True, seed), batch_size=None, num_workers=a.workers, prefetch_factor=2 if a.workers else None, pin_memory=dev == "cuda")
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=.02)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps + 1, pct_start=.08)
     sc = torch.amp.GradScaler(enabled=dev == "cuda")
-    best, run, t0, start, ck = -1, None, time.time(), 0, f"weights/{a.kind}.ckpt"
-    if a.resume and os.path.exists(ck):
+    best, run, t0, start, ck = held(a.kind, path, val, dev), None, time.time(), 0, os.path.join(WEIGHTS, f"{a.kind}.ckpt")
+    if a.resume and not os.path.exists(ck):
+        print(f"Không có {ck}: bắt đầu lượt mới" + ("" if a.init else " từ trọng số ngẫu nhiên. Muốn tinh chỉnh model đang có thì dùng --init."), flush=True)
+    elif a.resume:
         c = torch.load(ck, map_location=dev)
-        m.load_state_dict(c["m"]), opt.load_state_dict(c["opt"]), sch.load_state_dict(c["sch"]), sc.load_state_dict(c["sc"])
-        best, start = c["best"], c["step"]
-    os.makedirs("weights", exist_ok=True)
-    for step, b in enumerate(dl, start + 1):
-        x = b[0].to(dev, non_blocking=True).float() / 255
-        with torch.autocast("cuda", torch.float16, enabled=dev == "cuda"):
-            o = m(x)
-        o = o.float()
-        if a.kind == "rec":
-            L = torch.full((o.shape[0],), o.shape[1], dtype=torch.long)
-            loss = F.ctc_loss(o.log_softmax(-1).transpose(0, 1), b[1].to(dev), L, b[2], zero_infinity=True)
-        else:
-            loss = det_loss(o, b[1].to(dev))
-        opt.zero_grad(set_to_none=True)
-        sc.scale(loss).backward()
-        sc.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(m.parameters(), 5)
-        sc.step(opt), sc.update(), sch.step()
-        if step % 100 == 0:
-            run = loss.item() if run is None else .8 * run + .2 * loss.item()
-        if step % 500 == 0 or step == a.steps:
-            v, msg = evaluate(a.kind, m, val, dev)
-            if v > best:
-                best = v
-                torch.save(m.state_dict(), path)
-            torch.save({"m": m.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "sc": sc.state_dict(),
-                        "best": best, "step": step}, ck + ".tmp")
-            os.replace(ck + ".tmp", ck)
-            print(f"{a.kind} {step}/{a.steps} loss {run or 0:.4f}  {msg}  {(step - start) / (time.time() - t0):.1f} bước/s", flush=True)
-        if step >= a.steps:
-            break
+        m.load_state_dict(c["m"]), opt.load_state_dict(c["opt"]), sch.load_state_dict({k: v for k, v in c["sch"].items() if k not in ("total_steps", "_schedule_phases")}), sc.load_state_dict(c["sc"])
+        start = c["step"]
+    if start >= a.steps:
+        print(f"Lượt này đã xong {start} bước. Muốn train thêm thì tăng --steps.", flush=True)
+        return
+    os.makedirs(WEIGHTS, exist_ok=True)
+
+    def keep(step):
+        save({"m": m.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "sc": sc.state_dict(), "best": best, "step": step}, ck)
+
+    step, lost = start, 0
+    try:
+        for step, b in enumerate(dl, start + 1):
+            x = b[0].to(dev, non_blocking=True).float() / 255
+            with torch.autocast("cuda", torch.float16, enabled=dev == "cuda"):
+                o = m(x)
+            o = o.float()
+            if a.kind == "rec":
+                L = torch.full((o.shape[0],), o.shape[1], dtype=torch.long)
+                loss = F.ctc_loss(o.log_softmax(-1).transpose(0, 1), b[1].to(dev), L, b[2], zero_infinity=True)
+            else:
+                loss = det_loss(o, b[1].to(dev))
+            lost = 0 if torch.isfinite(loss) else lost + 1
+            if lost > 20:
+                raise SystemExit(f"Loss không còn là số từ bước {step - 20}. Giảm --lr rồi chạy lại với --resume.")
+            if lost:
+                continue
+            opt.zero_grad(set_to_none=True)
+            sc.scale(loss).backward()
+            sc.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 5)
+            sc.step(opt), sc.update(), sch.step()
+            if step % 100 == 0:
+                run = loss.item() if run is None else .8 * run + .2 * loss.item()
+            if step % 500 == 0 or step >= a.steps:           # >= vì bước cuối có thể vừa bị bỏ qua do NaN
+                v, msg = evaluate(a.kind, m, val, dev)
+                if v > best:
+                    best = v
+                    save(m.state_dict(), path)
+                keep(step)
+                print(f"{a.kind} {step}/{a.steps} loss {run or 0:.4f}  {msg}  {(step - start) / (time.time() - t0):.1f} bước/s", flush=True)
+            if step >= a.steps:
+                break
+    except KeyboardInterrupt:
+        keep(step - 1 if step > start else start)            # bước đang dở có thể mới chạy một phần
+        print(f"Đã dừng và lưu ở bước {max(step - 1, start)}. Chạy lại với --resume để train tiếp.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
